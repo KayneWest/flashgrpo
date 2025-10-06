@@ -58,8 +58,9 @@ optimizer.step()
 FlashGRPO implements the standard GRPO objective:
 
 $$
-\mathcal{L} = -\mathbb{E}\left[\min\left(r \cdot A,\ \text{clip}(r, 1-\varepsilon_1, 1+\varepsilon_2) \cdot A\right)\right] + \beta \cdot \mathrm{KL}(\pi_\text{ref} \| \pi)
+\mathcal{L} = -\mathbb{E}\left[\min\left(r \cdot A, \, \mathrm{clip}(r, 1-\varepsilon_1, 1+\varepsilon_2) \cdot A\right)\right] + \beta \cdot \mathrm{KL}(\pi_{\mathrm{ref}} \| \pi)
 $$
+
 but changes **how** the per‑token log-probabilities and gradients are computed to minimize memory, maximize throughput, and keep numerics stable at BF16/FP16 scale.
 
 #### What makes FlashGRPO different
@@ -68,13 +69,13 @@ but changes **how** the per‑token log-probabilities and gradients are computed
 Vanilla GRPO typically forms full logits $[N,V]$ (or full log-softmax) per step and then `gather`s target log‑probs, which costs $O(N \cdot V)$ memory traffic and forces a large temporary. FlashGRPO instead:
 
 * **Packs tokens** to keep only valid rows $N \le B \cdot T$ (mask + ignore index).
-* **Streams the vocabulary** in tiles of width $C$ (auto‑tuned by a memory budget) and runs cuBLAS GEMM $X[N,K] \times W_{v_0:v_1}^T[C,K] \rightarrow [N,C]$.
+* **Streams the vocabulary** in tiles of width $C$ (auto‑tuned by a memory budget) and runs cuBLAS GEMM $X[N,K] \times W_{v_0:v_1}^T[C,K] \to [N,C]$.
 * **Consumes each tile immediately** with a Triton reducer that performs *online log-sum-exp* (tracks per-row $(m,s)$) and **gathers the target logit** $z$ if it falls in the current tile. No global $[N,V]$ tensor is ever written.
 
 This keeps temporary memory to $O(N \cdot C)$ instead of $O(N \cdot V)$ while preserving full‑vocab accuracy.
 
 **2) Online LSE + softcap for numerics.**
-The Triton reducer maintains $(m, s)$ so that $\mathrm{LSE} = m + \log s$ is exact over all tiles. Optional **softcap** clamps logits to $\pm \text{softcap}$ during both forward and backward, with a proper **straight‑through gate** (derivative zero outside the cap). Temperature is applied in‑place **during reduction** to avoid extra GEMMs.
+The Triton reducer maintains $(m, s)$ so that $\mathrm{LSE} = m + \log s$ is exact over all tiles. Optional **softcap** clamps logits to $\pm \mathrm{softcap}$ during both forward and backward, with a proper **straight‑through gate** (derivative zero outside the cap). Temperature is applied in‑place **during reduction** to avoid extra GEMMs.
 
 **3) Overlapped execution (dual streams).**
 cuBLAS GEMM for tile $t+1$ runs concurrently with Triton reduction for tile $t$ using ping‑pong buffers and CUDA events. This hides reduction latency and keeps GEMM saturated.
@@ -83,18 +84,19 @@ cuBLAS GEMM for tile $t+1$ runs concurrently with Triton reduction for tile $t$ 
 Instead of backpropagating through a full log-softmax, FlashGRPO reconstructs per‑tile gradients:
 
 $$
-\frac{\partial \ell}{\partial \text{logits}_{i,v}} = \underbrace{\frac{\partial \ell}{\partial \log p_i}}_{\text{"grad_row"}} \cdot \left( \mathbb{1}[v = y_i] \cdot g_t - p_{i,v} \cdot g_{i,v} \right)
+\frac{\partial \ell}{\partial \mathrm{logits}_{i,v}} = \underbrace{\frac{\partial \ell}{\partial \log p_i}}_{\mathrm{grad\_row}} \cdot \left( \mathbb{1}[v = y_i] \cdot g_t - p_{i,v} \cdot g_{i,v} \right)
 $$
+
 then **contracts locally** to parameters:
 
-* **dX accumulation:** $dX \mathrel{+}= (\partial \ell/\partial \text{logits}) \times W_{\text{tile}}$
-* **dW accumulation:** $dW_{\text{tile}} \mathrel{+}= (\partial \ell/\partial \text{logits})^T \times X$
-* **dB accumulation (optional):** row‑wise sums over $\partial \ell/\partial \text{logits}$
+* **dX accumulation:** $dX += (\partial \ell/\partial \mathrm{logits}) \times W_{\mathrm{tile}}$  
+* **dW accumulation:** $dW_{\mathrm{tile}} += (\partial \ell/\partial \mathrm{logits})^T \times X$  
+* **dB accumulation (optional):** row‑wise sums over $\partial \ell/\partial \mathrm{logits}$
 
 The kernels compute these contractions per tile and stream across $V$, so no $[N,V]$ probability matrix is ever realized. Gradients are accumulated in FP32 and cast back to parameter dtype at the end.
 
 **5) Ratio/clip gradient is *selective* and stable.**
-FlashGRPO computes token‑wise $\log p - \log p_{\text{old}}$ in FP32 and clamps it to $[-10,10]$ before exponentiating. The gradient flows **only through the chosen branch** (the unclipped ratio branch when it wins and isn't hard‑clamped); if everything is clipped, a small fallback signal is used to avoid dead zones. The optional KL adds a closed‑form **k3** term $\exp(\text{ref}-\log p) - (\text{ref}-\log p) - 1$ with derivative $1 - \exp(\text{ref}-\log p)$.
+FlashGRPO computes token‑wise $\log p - \log p_{\mathrm{old}}$ in FP32 and clamps it to $[-10,10]$ before exponentiating. The gradient flows **only through the chosen branch** (the unclipped ratio branch when it wins and isn't hard‑clamped); if everything is clipped, a small fallback signal is used to avoid dead zones. The optional KL adds a closed‑form **k3** term $\exp(\mathrm{ref}-\log p) - (\mathrm{ref}-\log p) - 1$ with derivative $1 - \exp(\mathrm{ref}-\log p)$.
 
 **6) BF16/FP16 friendly with FP32 critical paths.**
 Inputs can be BF16/FP16; the reduction/LSE and accumulators are FP32. Chunk size is auto‑selected given $N$, $V$, dtype‑bytes, and a MB budget; everything is **128‑aligned** for coalescing.
@@ -172,13 +174,13 @@ memory_stats = profile_memory_usage(B=2, T=256, K=2048, V=16000)
 FlashGRPO implements GRPO with the following objective:
 
 $$
-L = -\mathbb{E}\left[\min\left(r \cdot A, \text{clip}(r, 1-\varepsilon_1, 1+\varepsilon_2) \cdot A\right)\right] + \beta \cdot \mathrm{KL}(\pi_{\text{ref}} \| \pi)
+L = -\mathbb{E}\left[\min\left(r \cdot A, \, \mathrm{clip}(r, 1-\varepsilon_1, 1+\varepsilon_2) \cdot A\right)\right] + \beta \cdot \mathrm{KL}(\pi_{\mathrm{ref}} \| \pi)
 $$
 
-where $r = \frac{\pi}{\pi_{\text{old}}}$
+where $r = \frac{\pi}{\pi_{\mathrm{old}}}$.
 
 Where:
-- $r = \exp(\log \pi - \log \pi_{\text{old}})$ is the probability ratio
+- $r = \exp(\log \pi - \log \pi_{\mathrm{old}})$ is the probability ratio
 - $A$ are the advantages  
 - $\varepsilon_1, \varepsilon_2$ are clipping bounds
 - $\beta$ is the KL regularization coefficient
