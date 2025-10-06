@@ -1,0 +1,21 @@
+# Include important files in source distribution
+include README.md
+include LICENSE
+include pyproject.toml
+include requirements.txt
+include requirements-dev.txt
+
+# Include package data
+recursive-include flashgrpo *.py
+recursive-include flashgrpo *.typed
+
+# Include examples and documentation
+recursive-include examples *.py *.md *.yml
+recursive-include docs *.rst *.md *.py
+
+# Exclude unnecessary files
+exclude .gitignore
+exclude .pre-commit-config.yaml
+recursive-exclude * __pycache__
+recursive-exclude * *.py[co]
+recursive-exclude * .DS_Store

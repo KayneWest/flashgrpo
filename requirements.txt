@@ -1,0 +1,7 @@
+# Core dependencies for FlashGRPO
+torch>=2.0.0
+triton>=2.1.0  
+numpy>=1.20.0
+
+# Optional dependencies for examples and development
+# Install with: pip install -r requirements-dev.txt
